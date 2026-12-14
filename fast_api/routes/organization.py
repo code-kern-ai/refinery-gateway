@@ -345,6 +345,7 @@ def get_mapped_sorted_paginated_users(
             "created_at": user.created_at.isoformat() if user.created_at else None,
             "metadata_public": user.metadata_public,
             "sso_provider": user.sso_provider,
+            "login_methods": kratos.get_login_methods_by_id(str(user.id)),
             "messages_created_this_month": user.messages_created_this_month,
             "messages_created_today": user.messages_created_today,
             "is_light_user": user.is_light_user,
@@ -374,6 +375,8 @@ def delete_user(request: Request, body: DeleteUserBody = Body(...)):
 def get_missing_kratos_data(request: Request, body: MissingUsersBody = Body(...)):
     auth_manager.check_admin_access(request.state)
     data = user.get_missing_kratos_data(body.user_ids)
+    for user_id, values in data.items():
+        values["login_methods"] = kratos.get_login_methods_by_id(user_id)
     return pack_json_result(data, wrap_for_frontend=False)
 
 
