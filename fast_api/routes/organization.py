@@ -106,8 +106,12 @@ def get_user_info(request: Request):
 @router.get("/get-user-info-extended")
 def get_user_info_extended(request: Request):
     user = auth_manager.get_user_by_info(request.state.info)
-    kratos.__refresh_identity_cache()
     name = resolve_user_name_by_id(user.id)
+    if not name or not name.get("first"):
+        # invited users set their name after the cache was filled; refresh only this identity,
+        # and only while the name is missing (a full refresh on every UI load is too expensive)
+        kratos.refresh_identity(user.id)
+        name = resolve_user_name_by_id(user.id)
     user_dict = {
         **sql_alchemy_to_dict(
             user,

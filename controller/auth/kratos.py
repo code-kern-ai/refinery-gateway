@@ -143,6 +143,22 @@ def get_identity_login_methods(identity: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def refresh_identity(user_id: str) -> None:
+    """Refresh a single identity in the cache (e.g. after the user changed their traits)."""
+    user_id = str(user_id)
+    try:
+        response = requests.get(f"{KRATOS_ADMIN_URL}/identities/{user_id}", timeout=10)
+    except requests.RequestException as e:
+        logger.warning(f"Could not refresh identity {user_id}: {e}")
+        return
+    if response.ok:
+        identity = response.json()
+        KRATOS_IDENTITY_CACHE[user_id] = {
+            "identity": identity,
+            "simple": __parse_identity_to_simple(identity),
+        }
+
+
 def get_login_methods_by_id(user_id: str) -> Optional[Dict[str, Any]]:
     return __get_identity(user_id).get("login_methods")
 
