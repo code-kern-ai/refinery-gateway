@@ -213,7 +213,7 @@ def resolve_user_name_and_email_by_id(user_id: str) -> dict:
     i = __get_identity(user_id, False)
     if i:
         i = i["identity"]
-    if i and "traits" in i and i["traits"]:
+    if i and "traits" in i and i["traits"] and "name" in i["traits"] and "email" in i["traits"]:
         return i["traits"]["name"], i["traits"]["email"]
     return None
 
