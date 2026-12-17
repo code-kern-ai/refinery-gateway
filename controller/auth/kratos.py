@@ -24,6 +24,12 @@ SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
 KRATOS_IDENTITY_CACHE: Dict[str, Any] = {}
 KRATOS_IDENTITY_CACHE_TIMEOUT = timedelta(minutes=30)
 
+# Since Kratos v26 the list endpoint returns credentials (types + identifiers) when
+# `include_credential` is set. The named type is also declassified (oidc -> decrypted provider
+# tokens, password -> hash), so name one that is not enabled: passkeys/webauthn are off, which
+# returns identifiers for every credential type and secrets for none.
+KRATOS_LIST_INCLUDE_CREDENTIALS = "include_credential=webauthn"
+
 LANGUAGE_INVITE_WITH_CODE = {
     "en": "Hello!\n\nClick the link to complete your account setup:\n\n{invite_link}\n\nYour one-time code: {recovery_code}\n\n",
     "de": "Hallo!\n\nKlicken Sie auf den Link, um Ihre Kontoeinrichtung abzuschließen:\n\n{invite_link}\n\nIhr Einmal-Code: {recovery_code}\n\n",
@@ -52,7 +58,9 @@ def get_cached_values(update_db_users: bool = True) -> Dict[str, Dict[str, Any]]
 
 def __refresh_identity_cache(update_db_users: bool = True) -> None:
     global KRATOS_IDENTITY_CACHE
-    request = requests.get(f"{KRATOS_ADMIN_URL}/admin/identities")
+    request = requests.get(
+        f"{KRATOS_ADMIN_URL}/admin/identities?{KRATOS_LIST_INCLUDE_CREDENTIALS}"
+    )
     if request.ok:
         collected = datetime.now()
         identities = request.json()
@@ -82,10 +90,8 @@ def __refresh_identity_cache(update_db_users: bool = True) -> None:
 
 
 def __ensure_credentials_metadata(identities: List[Dict[str, Any]]) -> None:
-    # The list endpoint does not return credentials on every Kratos version. They are needed to
-    # tell which sign-in methods an identity has (e.g. password + linked Microsoft SSO), so they
-    # are fetched per identity in that case. The single-identity endpoint returns the credential
-    # types and identifiers (without secrets/config) by default.
+    # Fallback only: the list call requests credentials via `include_credential`, so this should
+    # not fetch anything. Kept for identities the list returned without a credentials field.
     missing = [i for i in identities if i.get("credentials") is None]
     if not missing:
         return
@@ -93,7 +99,7 @@ def __ensure_credentials_metadata(identities: List[Dict[str, Any]]) -> None:
     def fetch(identity: Dict[str, Any]) -> None:
         try:
             response = requests.get(
-                f"{KRATOS_ADMIN_URL}/identities/{identity['id']}", timeout=10
+                f"{KRATOS_ADMIN_URL}/admin/identities/{identity['id']}", timeout=10
             )
             if response.ok:
                 identity["credentials"] = response.json().get("credentials") or {}
@@ -147,7 +153,7 @@ def refresh_identity(user_id: str) -> None:
     """Refresh a single identity in the cache (e.g. after the user changed their traits)."""
     user_id = str(user_id)
     try:
-        response = requests.get(f"{KRATOS_ADMIN_URL}/identities/{user_id}", timeout=10)
+        response = requests.get(f"{KRATOS_ADMIN_URL}/admin/identities/{user_id}", timeout=10)
     except requests.RequestException as e:
         logger.warning(f"Could not refresh identity {user_id}: {e}")
         return
@@ -250,7 +256,7 @@ def get_userid_from_mail(user_mail: str) -> str:
 
 def __search_kratos_for_user_mail(user_mail: str) -> str:
     request = requests.get(
-        f"{KRATOS_ADMIN_URL}/admin/identities?preview_credentials_identifier_similar={quote(user_mail)}"
+        f"{KRATOS_ADMIN_URL}/admin/identities?credentials_identifier={quote(user_mail)}"
     )
     if request.ok:
         identities = request.json()
@@ -387,7 +393,7 @@ def send_bulk_invite_emails_with_code(
 
 def check_user_exists(email: str) -> bool:
     request = requests.get(
-        f"{KRATOS_ADMIN_URL}/admin/identities?preview_credentials_identifier_similar={quote(email)}"
+        f"{KRATOS_ADMIN_URL}/admin/identities?credentials_identifier={quote(email)}"
     )
     if request.ok:
         identities = request.json()
