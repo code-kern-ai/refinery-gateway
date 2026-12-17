@@ -51,7 +51,7 @@ def get_cached_values(update_db_users: bool = True) -> Dict[str, Dict[str, Any]]
 
 def __refresh_identity_cache(update_db_users: bool = True) -> None:
     global KRATOS_IDENTITY_CACHE
-    request = requests.get(f"{KRATOS_ADMIN_URL}/identities")
+    request = requests.get(f"{KRATOS_ADMIN_URL}/admin/identities")
     if request.ok:
         collected = datetime.now()
         identities = request.json()
@@ -87,7 +87,11 @@ def __get_link_from_kratos_request(request: requests.Response) -> str:
             parts = link.split("<")
             for part in parts:
                 if 'rel="next"' in part:
-                    return part.split(">")[0].replace("/admin", KRATOS_ADMIN_URL)
+                    next_path = part.split(">")[0]
+                    if next_path.startswith("http"):
+                        return next_path
+                    # the link path already carries the /admin prefix
+                    return f"{KRATOS_ADMIN_URL}{next_path}"
     return None
 
 
@@ -102,7 +106,7 @@ def __get_identity(user_id: str, only_simple: bool = True) -> Dict[str, Any]:
 
     if len(user_id) == 36:
         # check not new entry outside cache
-        request = requests.get(f"{KRATOS_ADMIN_URL}/identities/{user_id}")
+        request = requests.get(f"{KRATOS_ADMIN_URL}/admin/identities/{user_id}")
         if request.ok:
             identity = request.json()
             if identity["id"] == user_id:
@@ -160,7 +164,7 @@ def get_userid_from_mail(user_mail: str) -> str:
 
 def __search_kratos_for_user_mail(user_mail: str) -> str:
     request = requests.get(
-        f"{KRATOS_ADMIN_URL}/identities?preview_credentials_identifier_similar={quote(user_mail)}"
+        f"{KRATOS_ADMIN_URL}/admin/identities?preview_credentials_identifier_similar={quote(user_mail)}"
     )
     if request.ok:
         identities = request.json()
@@ -231,14 +235,14 @@ def create_user_kratos(email: str, provider: str = None):
             }
         }
     response_create = requests.post(
-        f"{KRATOS_ADMIN_URL}/identities",
+        f"{KRATOS_ADMIN_URL}/admin/identities",
         json=payload_registration,
     )
     return response_create.json() if response_create.ok else None
 
 
 def delete_user_kratos(user_id: str) -> bool:
-    response_delete = requests.delete(f"{KRATOS_ADMIN_URL}/identities/{user_id}")
+    response_delete = requests.delete(f"{KRATOS_ADMIN_URL}/admin/identities/{user_id}")
     if response_delete.ok:
         del KRATOS_IDENTITY_CACHE[user_id]
         return True
@@ -251,7 +255,7 @@ def get_recovery_code(user_id: str) -> Dict[str, Any]:
         "identity_id": user_id,
     }
     response = requests.post(
-        f"{KRATOS_ADMIN_URL}/recovery/code", json=payload_recovery_code
+        f"{KRATOS_ADMIN_URL}/admin/recovery/code", json=payload_recovery_code
     )
     if not response.ok:
         logger.warning(
@@ -297,7 +301,7 @@ def send_bulk_invite_emails_with_code(
 
 def check_user_exists(email: str) -> bool:
     request = requests.get(
-        f"{KRATOS_ADMIN_URL}/identities?preview_credentials_identifier_similar={quote(email)}"
+        f"{KRATOS_ADMIN_URL}/admin/identities?preview_credentials_identifier_similar={quote(email)}"
     )
     if request.ok:
         identities = request.json()
