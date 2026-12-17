@@ -206,15 +206,10 @@ def __migrate_kratos_users():
             ]
         if user_database.metadata_public != user_identity["metadata_public"]:
             user_database.metadata_public = user_identity["metadata_public"]
-        sso_provider = (
-            (
-                user_identity["metadata_public"]
-                .get("registration_scope", {})
-                .get("provider_id", None)
-            )
-            if user_identity["metadata_public"]
-            else None
-        )
+        # registration provider, or the first provider linked to an email + password account
+        # derived from the identity itself, so it does not depend on the cache entry's shape
+        sso_providers = kratos.get_identity_login_methods(user_identity)["sso_providers"]
+        sso_provider = sso_providers[0] if sso_providers else None
         if user_database.sso_provider != sso_provider:
             user_database.sso_provider = sso_provider
         if user_database.is_admin != users_kratos[user_id]["simple"]["is_admin"]:

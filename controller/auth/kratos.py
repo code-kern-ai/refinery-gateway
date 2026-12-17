@@ -1,6 +1,7 @@
 from email.mime.text import MIMEText
 import smtplib
-from typing import Union, Any, List, Dict
+from typing import Union, Any, List, Dict, Optional
+from concurrent.futures import ThreadPoolExecutor
 import os
 import requests
 import logging
@@ -62,6 +63,8 @@ def __refresh_identity_cache(update_db_users: bool = True) -> None:
             if request.ok:
                 identities.extend(request.json())
 
+        __ensure_credentials_metadata(identities)
+
         KRATOS_IDENTITY_CACHE = {
             identity["id"]: {
                 "identity": identity,
@@ -76,6 +79,88 @@ def __refresh_identity_cache(update_db_users: bool = True) -> None:
 
     if update_db_users:
         manager.migrate_kratos_users()
+
+
+def __ensure_credentials_metadata(identities: List[Dict[str, Any]]) -> None:
+    # The list endpoint does not return credentials on every Kratos version. They are needed to
+    # tell which sign-in methods an identity has (e.g. password + linked Microsoft SSO), so they
+    # are fetched per identity in that case. The single-identity endpoint returns the credential
+    # types and identifiers (without secrets/config) by default.
+    missing = [i for i in identities if i.get("credentials") is None]
+    if not missing:
+        return
+
+    def fetch(identity: Dict[str, Any]) -> None:
+        try:
+            response = requests.get(
+                f"{KRATOS_ADMIN_URL}/identities/{identity['id']}", timeout=10
+            )
+            if response.ok:
+                identity["credentials"] = response.json().get("credentials") or {}
+        except requests.RequestException as e:
+            logger.warning(f"Could not fetch credentials for {identity['id']}: {e}")
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(fetch, missing))
+
+
+def get_identity_login_methods(identity: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Sign-in methods of an identity, derived from its credentials.
+
+    Returns {"password": bool | None, "sso_providers": [str], "sso_linked": bool}
+    - password: None if the credentials are unknown (not returned by Kratos)
+    - sso_providers: lower-cased provider ids (e.g. "microsoft"), registration provider first
+    - sso_linked: an SSO provider was linked to an identity that was not registered via SSO
+      (metadata_public.registration_scope is only written by the mapper at registration)
+    """
+    credentials = identity.get("credentials")
+    has_password = None
+    providers: List[str] = []
+    if credentials is not None:
+        has_password = bool((credentials.get("password") or {}).get("identifiers"))
+        for identifier in (credentials.get("oidc") or {}).get("identifiers") or []:
+            # oidc identifiers have the format "<provider id>:<subject>"
+            provider = identifier.split(":", 1)[0].strip().lower()
+            if provider and provider not in providers:
+                providers.append(provider)
+
+    registration_provider = (
+        ((identity.get("metadata_public") or {}).get("registration_scope") or {}).get(
+            "provider_id"
+        )
+        or ""
+    ).lower()
+    if registration_provider:
+        if registration_provider in providers:
+            providers.remove(registration_provider)
+        providers.insert(0, registration_provider)
+
+    return {
+        "password": has_password,
+        "sso_providers": providers,
+        "sso_linked": bool(providers) and not registration_provider,
+    }
+
+
+def refresh_identity(user_id: str) -> None:
+    """Refresh a single identity in the cache (e.g. after the user changed their traits)."""
+    user_id = str(user_id)
+    try:
+        response = requests.get(f"{KRATOS_ADMIN_URL}/identities/{user_id}", timeout=10)
+    except requests.RequestException as e:
+        logger.warning(f"Could not refresh identity {user_id}: {e}")
+        return
+    if response.ok:
+        identity = response.json()
+        KRATOS_IDENTITY_CACHE[user_id] = {
+            "identity": identity,
+            "simple": __parse_identity_to_simple(identity),
+        }
+
+
+def get_login_methods_by_id(user_id: str) -> Optional[Dict[str, Any]]:
+    return __get_identity(user_id).get("login_methods")
 
 
 def __get_link_from_kratos_request(request: requests.Response) -> str:
@@ -135,6 +220,7 @@ def __parse_identity_to_simple(identity: Dict[str, Any]) -> Dict[str, str]:
         "firstName": None,
         "lastName": None,
         "is_admin": get_identity_is_admin(identity),
+        "login_methods": get_identity_login_methods(identity),
     }
     if "traits" in identity:
         r["mail"] = identity["traits"]["email"]
