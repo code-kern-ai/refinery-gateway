@@ -1,6 +1,7 @@
 from email.mime.text import MIMEText
 import smtplib
-from typing import Union, Any, List, Dict,Tuple
+from typing import Union, Any, List, Dict, Optional
+from concurrent.futures import ThreadPoolExecutor
 import os
 import requests
 import logging
@@ -22,6 +23,12 @@ SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
 # "collected" -> timestamp
 KRATOS_IDENTITY_CACHE: Dict[str, Any] = {}
 KRATOS_IDENTITY_CACHE_TIMEOUT = timedelta(minutes=30)
+
+# Since Kratos v26 the list endpoint returns credentials (types + identifiers) when
+# `include_credential` is set. The named type is also declassified (oidc -> decrypted provider
+# tokens, password -> hash), so name one that is not enabled: passkeys/webauthn are off, which
+# returns identifiers for every credential type and secrets for none.
+KRATOS_LIST_INCLUDE_CREDENTIALS = "include_credential=webauthn"
 
 LANGUAGE_INVITE_WITH_CODE = {
     "en": "Hello!\n\nClick the link to complete your account setup:\n\n{invite_link}\n\nYour one-time code: {recovery_code}\n\n",
@@ -51,7 +58,9 @@ def get_cached_values(update_db_users: bool = True) -> Dict[str, Dict[str, Any]]
 
 def __refresh_identity_cache(update_db_users: bool = True) -> None:
     global KRATOS_IDENTITY_CACHE
-    request = requests.get(f"{KRATOS_ADMIN_URL}/identities")
+    request = requests.get(
+        f"{KRATOS_ADMIN_URL}/admin/identities?{KRATOS_LIST_INCLUDE_CREDENTIALS}"
+    )
     if request.ok:
         collected = datetime.now()
         identities = request.json()
@@ -61,6 +70,8 @@ def __refresh_identity_cache(update_db_users: bool = True) -> None:
             request = requests.get(next_link)
             if request.ok:
                 identities.extend(request.json())
+
+        __ensure_credentials_metadata(identities)
 
         KRATOS_IDENTITY_CACHE = {
             identity["id"]: {
@@ -78,6 +89,86 @@ def __refresh_identity_cache(update_db_users: bool = True) -> None:
         manager.migrate_kratos_users()
 
 
+def __ensure_credentials_metadata(identities: List[Dict[str, Any]]) -> None:
+    # Fallback only: the list call requests credentials via `include_credential`, so this should
+    # not fetch anything. Kept for identities the list returned without a credentials field.
+    missing = [i for i in identities if i.get("credentials") is None]
+    if not missing:
+        return
+
+    def fetch(identity: Dict[str, Any]) -> None:
+        try:
+            response = requests.get(
+                f"{KRATOS_ADMIN_URL}/admin/identities/{identity['id']}", timeout=10
+            )
+            if response.ok:
+                identity["credentials"] = response.json().get("credentials") or {}
+        except requests.RequestException as e:
+            logger.warning(f"Could not fetch credentials for {identity['id']}: {e}")
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(fetch, missing))
+
+
+def get_identity_login_methods(identity: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Sign-in methods of an identity, derived from its credentials.
+
+    Returns {"password": bool | None, "sso_providers": [str], "sso_linked": bool}
+    - password: None if the credentials are unknown (not returned by Kratos)
+    - sso_providers: lower-cased provider ids (e.g. "microsoft"), registration provider first
+    - sso_linked: an SSO provider was linked to an identity that was not registered via SSO
+      (metadata_public.registration_scope is only written by the mapper at registration)
+    """
+    credentials = identity.get("credentials")
+    has_password = None
+    providers: List[str] = []
+    if credentials is not None:
+        has_password = bool((credentials.get("password") or {}).get("identifiers"))
+        for identifier in (credentials.get("oidc") or {}).get("identifiers") or []:
+            # oidc identifiers have the format "<provider id>:<subject>"
+            provider = identifier.split(":", 1)[0].strip().lower()
+            if provider and provider not in providers:
+                providers.append(provider)
+
+    registration_provider = (
+        ((identity.get("metadata_public") or {}).get("registration_scope") or {}).get(
+            "provider_id"
+        )
+        or ""
+    ).lower()
+    if registration_provider:
+        if registration_provider in providers:
+            providers.remove(registration_provider)
+        providers.insert(0, registration_provider)
+
+    return {
+        "password": has_password,
+        "sso_providers": providers,
+        "sso_linked": bool(providers) and not registration_provider,
+    }
+
+
+def refresh_identity(user_id: str) -> None:
+    """Refresh a single identity in the cache (e.g. after the user changed their traits)."""
+    user_id = str(user_id)
+    try:
+        response = requests.get(f"{KRATOS_ADMIN_URL}/admin/identities/{user_id}", timeout=10)
+    except requests.RequestException as e:
+        logger.warning(f"Could not refresh identity {user_id}: {e}")
+        return
+    if response.ok:
+        identity = response.json()
+        KRATOS_IDENTITY_CACHE[user_id] = {
+            "identity": identity,
+            "simple": __parse_identity_to_simple(identity),
+        }
+
+
+def get_login_methods_by_id(user_id: str) -> Optional[Dict[str, Any]]:
+    return __get_identity(user_id).get("login_methods")
+
+
 def __get_link_from_kratos_request(request: requests.Response) -> str:
     # rel=next only if there is more than 1 page
     # </admin/identities?page_size=1&page_token=00000000-0000-0000-0000-000000000000>; rel="first",</admin/identities?page_size=1&page_token=08f30706-9919-4776-9018-6a56c4fa8bb9>; rel="next"
@@ -87,7 +178,11 @@ def __get_link_from_kratos_request(request: requests.Response) -> str:
             parts = link.split("<")
             for part in parts:
                 if 'rel="next"' in part:
-                    return part.split(">")[0].replace("/admin", KRATOS_ADMIN_URL)
+                    next_path = part.split(">")[0]
+                    if next_path.startswith("http"):
+                        return next_path
+                    # the link path already carries the /admin prefix
+                    return f"{KRATOS_ADMIN_URL}{next_path}"
     return None
 
 
@@ -102,7 +197,7 @@ def __get_identity(user_id: str, only_simple: bool = True) -> Dict[str, Any]:
 
     if len(user_id) == 36:
         # check not new entry outside cache
-        request = requests.get(f"{KRATOS_ADMIN_URL}/identities/{user_id}")
+        request = requests.get(f"{KRATOS_ADMIN_URL}/admin/identities/{user_id}")
         if request.ok:
             identity = request.json()
             if identity["id"] == user_id:
@@ -131,6 +226,7 @@ def __parse_identity_to_simple(identity: Dict[str, Any]) -> Dict[str, str]:
         "firstName": None,
         "lastName": None,
         "is_admin": get_identity_is_admin(identity),
+        "login_methods": get_identity_login_methods(identity),
     }
     if "traits" in identity:
         r["mail"] = identity["traits"]["email"]
@@ -160,7 +256,7 @@ def get_userid_from_mail(user_mail: str) -> str:
 
 def __search_kratos_for_user_mail(user_mail: str) -> str:
     request = requests.get(
-        f"{KRATOS_ADMIN_URL}/identities?preview_credentials_identifier_similar={quote(user_mail)}"
+        f"{KRATOS_ADMIN_URL}/admin/identities?credentials_identifier={quote(user_mail)}"
     )
     if request.ok:
         identities = request.json()
@@ -209,14 +305,13 @@ def expand_user_mail_name(
     return final
 
 
-def resolve_user_name_and_email_by_id(user_id: str) -> Tuple[Dict,str]:
+def resolve_user_name_and_email_by_id(user_id: str) -> dict:
     i = __get_identity(user_id, False)
     if i:
         i = i["identity"]
-    if i and "traits" in i and i["traits"] and "name" in i["traits"] and "email" in i["traits"]:
-            return i["traits"]["name"], i["traits"]["email"]
-        
-    return {"last":"","first":"Unknown"},""
+    if i and "traits" in i and i["traits"]:
+        return i["traits"]["name"], i["traits"]["email"]
+    return None
 
 
 def create_user_kratos(email: str, provider: str = None):
@@ -232,14 +327,14 @@ def create_user_kratos(email: str, provider: str = None):
             }
         }
     response_create = requests.post(
-        f"{KRATOS_ADMIN_URL}/identities",
+        f"{KRATOS_ADMIN_URL}/admin/identities",
         json=payload_registration,
     )
     return response_create.json() if response_create.ok else None
 
 
 def delete_user_kratos(user_id: str) -> bool:
-    response_delete = requests.delete(f"{KRATOS_ADMIN_URL}/identities/{user_id}")
+    response_delete = requests.delete(f"{KRATOS_ADMIN_URL}/admin/identities/{user_id}")
     if response_delete.ok:
         del KRATOS_IDENTITY_CACHE[user_id]
         return True
@@ -252,7 +347,7 @@ def get_recovery_code(user_id: str) -> Dict[str, Any]:
         "identity_id": user_id,
     }
     response = requests.post(
-        f"{KRATOS_ADMIN_URL}/recovery/code", json=payload_recovery_code
+        f"{KRATOS_ADMIN_URL}/admin/recovery/code", json=payload_recovery_code
     )
     if not response.ok:
         logger.warning(
@@ -298,7 +393,7 @@ def send_bulk_invite_emails_with_code(
 
 def check_user_exists(email: str) -> bool:
     request = requests.get(
-        f"{KRATOS_ADMIN_URL}/identities?preview_credentials_identifier_similar={quote(email)}"
+        f"{KRATOS_ADMIN_URL}/admin/identities?credentials_identifier={quote(email)}"
     )
     if request.ok:
         identities = request.json()
