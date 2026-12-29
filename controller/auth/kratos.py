@@ -18,6 +18,7 @@ SMTP_HOST = os.getenv("SMTP_HOST")
 SMTP_PORT = os.getenv("SMTP_PORT")
 SMTP_USER = os.getenv("SMTP_USER")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
+SMTP_FROM_ADDRESS = os.getenv("SMTP_FROM_ADDRESS", "cognition@kern.ai")
 
 # user_id -> {"identity" -> full identity, "simple" -> {"id": str, "mail": str, "firstName": str, "lastName": str}}
 # "collected" -> timestamp
@@ -388,7 +389,7 @@ def send_bulk_invite_emails_with_code(
             )
             msg = MIMEText(f"{body_de}\n\n------\n\n{body_en}")
             msg["Subject"] = INVITATION_SUBJECT
-            msg["From"] = "signup@kern.ai"
+            msg["From"] = SMTP_FROM_ADDRESS
             msg["To"] = to_email
             server.send_message(msg)
 
