@@ -374,6 +374,15 @@ def delete_user(request: Request, body: DeleteUserBody = Body(...)):
     return get_silent_success()
 
 
+# in use admin-dashboard (18.12.26)
+@router.get("/search-users")
+def search_users(request: Request, search: str):
+    auth_manager.check_admin_access(request.state)
+    return pack_json_result(
+        user_manager.search_user_ids_by_email(search), wrap_for_frontend=False
+    )
+
+
 # in use admin-dashboard (08.01.25)
 @router.post("/missing-kratos-data")
 def get_missing_kratos_data(request: Request, body: MissingUsersBody = Body(...)):

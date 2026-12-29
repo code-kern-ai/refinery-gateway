@@ -5,6 +5,7 @@ from controller.auth import kratos
 from submodules.model.exceptions import EntityNotFoundException
 from controller.organization import manager as organization_manager
 from datetime import datetime, timedelta
+from sqlalchemy import func, select
 from util.decorator import param_throttle
 from submodules.model.util import is_string_true_value, sql_alchemy_to_dict
 from submodules.model.business_objects import team_member as team_member_db_co
@@ -217,3 +218,22 @@ def __migrate_kratos_users():
         if user_database.is_admin != users_kratos[user_id]["simple"]["is_admin"]:
             user_database.is_admin = users_kratos[user_id]["simple"]["is_admin"]
     general.commit()
+
+
+# Kratos v1.2+ only offers starts-with search (preview_credentials_identifier_similar), so the
+# admin "search all users" contains-search runs on the emails synced into the refinery DB.
+USER_SEARCH_LIMIT = 100
+
+
+def search_user_ids_by_email(search: str, limit: int = USER_SEARCH_LIMIT) -> List[str]:
+    search = (search or "").strip()
+    if not search:
+        return []
+    # case-insensitive contains; autoescape treats % and _ in the input literally
+    statement = (
+        select(User.id)
+        .where(func.lower(User.email).contains(search.lower(), autoescape=True))
+        .order_by(User.email)
+        .limit(limit)
+    )
+    return [str(user_id) for user_id in general.execute(statement).scalars().all()]

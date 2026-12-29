@@ -153,7 +153,9 @@ def refresh_identity(user_id: str) -> None:
     """Refresh a single identity in the cache (e.g. after the user changed their traits)."""
     user_id = str(user_id)
     try:
-        response = requests.get(f"{KRATOS_ADMIN_URL}/admin/identities/{user_id}", timeout=10)
+        response = requests.get(
+            f"{KRATOS_ADMIN_URL}/admin/identities/{user_id}", timeout=10
+        )
     except requests.RequestException as e:
         logger.warning(f"Could not refresh identity {user_id}: {e}")
         return
